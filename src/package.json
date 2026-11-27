@@ -1,7 +1,7 @@
 {
   "name": "gql-build",
   "version": "1.0.0",
-  "description": "Dynamic Imperative Query Builder",
+  "description": "Dynamic Imperative Query Builder for GraphQL",
   "homepage": "https://github.com/pragmasujit/gql-build#readme",
   "bugs": {
     "url": "https://github.com/pragmasujit/gql-build/issues"
@@ -10,11 +10,39 @@
     "type": "git",
     "url": "git+https://github.com/pragmasujit/gql-build.git"
   },
-  "license": "ISC",
+  "license": "MIT",
   "author": "pragmasujit",
   "type": "commonjs",
   "main": "index.js",
+  "exports": {
+    ".": {
+      "require": "./index.js",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "graphql",
+    "graphql-builder",
+    "query-builder",
+    "dynamic-query",
+    "imperative-query-builder",
+    "graphql-query",
+    "graphql-mutation",
+    "graphql-subscription",
+    "graphql-ast"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test"
+  },
+  "dependencies": {
+    "graphql": "^16.11.0"
   }
 }
