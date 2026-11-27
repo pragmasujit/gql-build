@@ -1,0 +1,20 @@
+{
+  "name": "gql-build",
+  "version": "1.0.0",
+  "description": "Dynamic Imperative Query Builder",
+  "homepage": "https://github.com/pragmasujit/gql-build#readme",
+  "bugs": {
+    "url": "https://github.com/pragmasujit/gql-build/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pragmasujit/gql-build.git"
+  },
+  "license": "ISC",
+  "author": "pragmasujit",
+  "type": "commonjs",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  }
+}
