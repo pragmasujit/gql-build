@@ -2,20 +2,21 @@
 
 **Build GraphQL operations structurally.**
 
-`gql-build` is a lightweight, composable GraphQL query builder designed to help developers construct queries, mutations, and subscriptions programmatically.
+`gql-build` is a lightweight, composable GraphQL query builder designed to help developers construct queries, mutations, and subscriptions programmatically using the GraphQL AST (`graphql`).
 
-Instead of manually concatenating GraphQL strings, `gql-build` provides a structured API for building nested fields, arguments, filters, variables, and pagination.
+Instead of manually concatenating GraphQL strings, `gql-build` provides a fluent API for building selection sets, nested input arguments, filters, variables, enum literals, and connection-style pagination — and outputs either a `DocumentNode` AST (`build()`) or a formatted GraphQL string (`buildString()` / `toString()`).
 
 ## Features
 
-- **Composable architecture** — Build complex GraphQL operations using reusable building blocks.
-- **Nested fields** — Construct deeply nested GraphQL selections.
-- **Queries, mutations, and subscriptions** — Support for all three operation types.
-- **Arguments and filters** — Build arguments and filter expressions programmatically.
-- **Variables** — Work with GraphQL variables instead of hardcoding values.
-- **Pagination** — Support connection-style pagination.
-- **AST-based generation** — Use the GraphQL AST to construct valid GraphQL syntax rather than relying on manual string concatenation.
-- **Apollo compatibility** — Designed to work with GraphQL tooling such as Apollo Client.
+- **AST-based generation** — Builds valid `DocumentNode` ASTs using `graphql` rather than fragile string concatenation.
+- **Queries, mutations, and subscriptions** — Supports all GraphQL operation types, including optional operation names.
+- **Arguments & nested inputs** — Pass scalars, arrays, plain objects, `enumValue()`, `variable()`, or build nested structures with `hasArgumentBranch` / `ArgumentBuilder`.
+- **Filters** — Supports direct `where` filters (`hasFilter`, `hasBooleanFilter`, `hasStringFilter`) and operator-based filters (`withFilters` / `FilterBuilder`).
+- **Variables** — Declare typed GraphQL variables with `withVariable()` and reference them cleanly with `variable()`.
+- **Pagination** — Connection-style `first` and `after` pagination arguments via `usePaging()`.
+- **Multi-root & alias support** — Target specific root fields or aliases using `fieldName`.
+- **Dual ESM + CommonJS & TypeScript** — Works with `import` and `require`, with bundled `.d.ts` / `.d.mts` declarations.
+- **Apollo & graphql-js compatible** — `build()` returns a standard GraphQL `DocumentNode` accepted directly by Apollo Client, `graphql-js`, `urql`, and other GraphQL tooling.
 
 ## Installation
 
@@ -23,18 +24,24 @@ Instead of manually concatenating GraphQL strings, `gql-build` provides a struct
 npm install gql-build
 ```
 
-Install the GraphQL dependency if it is not already available in your project:
+Requires **Node.js `>= 18`**. `graphql` (`^16.11.0`) is declared as a dependency and installed automatically.
 
-```bash
-npm install graphql
+Both ESM and CommonJS imports are supported, and `GraphQLQueryBuilder` is exported as an alias for `gqlBuild`:
+
+```javascript
+// ESM
+import gqlBuild, { GraphQLQueryBuilder, variable, enumValue } from "gql-build";
+
+// CommonJS
+const { gqlBuild, GraphQLQueryBuilder, variable, enumValue } = require("gql-build");
 ```
 
 ## Quick Start
 
 ```javascript
-import { GraphQLQueryBuilder } from "gql-build";
+import { gqlBuild } from "gql-build";
 
-const query = new GraphQLQueryBuilder("query");
+const query = new gqlBuild("query");
 
 query.hasFields(`
   users {
@@ -44,15 +51,17 @@ query.hasFields(`
   }
 `);
 
-const result = query.build();
+// Formatted GraphQL string:
+console.log(query.buildString());
 
-console.log(result);
+// Or get the GraphQL DocumentNode AST (for Apollo Client, execute, validate, etc.):
+const documentNode = query.build();
 ```
 
-The generated operation:
+Generated GraphQL:
 
 ```graphql
-query {
+{
   users {
     id
     name
@@ -61,14 +70,16 @@ query {
 }
 ```
 
-## Building Queries
+> **Note:** `build()` returns a GraphQL `DocumentNode` AST object. Use `buildString()` (or `toString()`) when you want the formatted GraphQL query string.
 
-Create a query and define its selection fields.
+## Building Named Operations
+
+Pass an optional operation name as the second constructor argument:
 
 ```javascript
-const query = new GraphQLQueryBuilder("query");
+import { gqlBuild } from "gql-build";
 
-query.hasFields(`
+const query = new gqlBuild("query", "GetUser").hasFields(`
   user {
     id
     name
@@ -76,163 +87,266 @@ query.hasFields(`
   }
 `);
 
-const result = query.build();
+console.log(query.buildString());
 ```
 
-## Arguments
+Generated GraphQL:
 
-Add arguments to GraphQL fields.
-
-```javascript
-const query = new GraphQLQueryBuilder("query");
-
-query.hasFields(`
+```graphql
+query GetUser {
   user {
     id
     name
+    email
   }
-`);
+}
+```
 
-query.hasArgument("id", 10);
+## Arguments & Enums
 
-const result = query.build();
+Add selection fields first with `hasFields()`, then attach arguments to the root field. Use `enumValue()` when passing an unquoted GraphQL enum literal.
+
+```javascript
+import { gqlBuild, enumValue } from "gql-build";
+
+const query = new gqlBuild("query")
+  .hasFields(`
+    users {
+      id
+      name
+    }
+  `)
+  .hasArgument("limit", 10)
+  .hasArgument("order", enumValue("ASC"));
+
+console.log(query.buildString());
+```
+
+Generated GraphQL:
+
+```graphql
+{
+  users(limit: 10, order: ASC) {
+    id
+    name
+  }
+}
+```
+
+### Nested Object Arguments (`hasArgumentBranch` & `ArgumentBuilder`)
+
+Construct nested input objects cleanly with `hasArgumentBranch`:
+
+```javascript
+import { gqlBuild, enumValue } from "gql-build";
+
+const mutation = new gqlBuild("mutation", "UpdateProfile")
+  .hasFields(`
+    updateUser {
+      id
+      name
+    }
+  `)
+  .hasArgumentBranch("input", (args) => {
+    args.add("name", "Ada Lovelace").branch("preferences", (prefs) => {
+      prefs.add("theme", enumValue("DARK")).add("notifications", true);
+    });
+  });
+
+console.log(mutation.buildString());
+```
+
+Generated GraphQL:
+
+```graphql
+mutation UpdateProfile {
+  updateUser(
+    input: {name: "Ada Lovelace", preferences: {theme: DARK, notifications: true}}
+  ) {
+    id
+    name
+  }
+}
 ```
 
 ## Filters
 
-Build filter expressions programmatically.
+Add `where` filters either directly with `hasFilter()` / `hasBooleanFilter()` / `hasStringFilter()`, or with `withFilters()` using `FilterBuilder`:
 
 ```javascript
-const query = new GraphQLQueryBuilder("query");
+import { gqlBuild } from "gql-build";
 
-query.hasFields(`
-  users {
+const query = new gqlBuild("query")
+  .hasFields(`
+    users {
+      id
+      name
+    }
+  `)
+  .withFilters((f) => {
+    f.equals("status", "ACTIVE")
+      .gte("age", 18)
+      .lte("age", 65)
+      .in("role", ["ADMIN", "EDITOR"]);
+  });
+
+console.log(query.buildString());
+```
+
+Generated GraphQL:
+
+```graphql
+{
+  users(
+    where: {status: {eq: "ACTIVE"}, age: {gte: 18, lte: 65}, role: {in: ["ADMIN", "EDITOR"]}}
+  ) {
     id
     name
   }
-`);
-
-query.hasFilter("status", "ACTIVE");
-
-const result = query.build();
+}
 ```
 
-The filter builder also supports operators such as:
+`FilterBuilder` supports:
 
-- `equals`
-- `notEquals`
-- `in`
-- `notIn`
-- `contains`
-- `startsWith`
-- `endsWith`
-- `gt`
-- `gte`
-- `lt`
-- `lte`
-- `isNull`
+- `set(name, value)`
+- `equals(name, value)` → `{ eq: value }`
+- `notEquals(name, value)` → `{ neq: value }`
+- `in(name, values)` → `{ in: values }`
+- `notIn(name, values)` → `{ notIn: values }`
+- `contains(name, value)` → `{ contains: value }`
+- `startsWith(name, value)` → `{ startsWith: value }`
+- `endsWith(name, value)` → `{ endsWith: value }`
+- `gt(name, value)` → `{ gt: value }`
+- `gte(name, value)` → `{ gte: value }`
+- `lt(name, value)` → `{ lt: value }`
+- `lte(name, value)` → `{ lte: value }`
+- `isNull(name, value = true)` → `{ isNull: value }`
+
+Chaining multiple operator calls on the same field name (such as `.gte("age", 18).lte("age", 65)`) merges their operators into a single filter object. Note that your GraphQL server's schema determines which filter input fields and operators it accepts.
 
 ## Variables
 
-Use variables to keep dynamic values separate from the query definition.
+Declare variables with `withVariable(name, type, defaultValue?)` and reference them in arguments, filters, or pagination using `variable(name)`:
 
 ```javascript
-const query = new GraphQLQueryBuilder("query");
+import { gqlBuild, variable } from "gql-build";
 
-query.hasFields(`
-  user {
-    id
-    name
-  }
-`);
+const query = new gqlBuild("query", "GetUserById")
+  .hasFields(`
+    user {
+      id
+      name
+    }
+  `)
+  .withVariable("userId", "ID!")
+  .hasArgument("id", variable("userId"));
 
-query.withVariable("userId", "ID!", 10);
-
-const result = query.build();
+console.log(query.buildString());
 ```
 
-This allows the operation to use GraphQL variables instead of embedding dynamic values directly into the query.
+Generated GraphQL:
 
-## Mutations
-
-The builder can also construct mutations.
-
-```javascript
-const mutation = new GraphQLQueryBuilder("mutation");
-
-mutation.hasFields(`
-  createUser {
+```graphql
+query GetUserById($userId: ID!) {
+  user(id: $userId) {
     id
     name
   }
-`);
-
-const result = mutation.build();
+}
 ```
 
-## Subscriptions
+## Mutations & Subscriptions
 
-Subscriptions can be constructed using the same builder interface.
+Construct mutations and subscriptions with the same builder API:
 
 ```javascript
-const subscription = new GraphQLQueryBuilder("subscription");
+import { gqlBuild, variable } from "gql-build";
 
-subscription.hasFields(`
-  userUpdated {
-    id
-    name
-  }
-`);
+const mutation = new gqlBuild("mutation", "CreateUser")
+  .hasFields(`
+    createUser {
+      id
+      name
+    }
+  `)
+  .withVariable("input", "CreateUserInput!")
+  .hasArgument("input", variable("input"));
 
-const result = subscription.build();
+const subscription = new gqlBuild("subscription", "OnUserUpdated")
+  .hasFields(`
+    userUpdated {
+      id
+      name
+    }
+  `);
 ```
 
 ## Pagination
 
-Use the pagination functionality to construct connection-style queries.
+Add selection fields first with `hasFields()`, then call `usePaging()` to attach connection-style `first` and `after` arguments:
 
 ```javascript
-const query = new GraphQLQueryBuilder("query");
+import { gqlBuild, variable } from "gql-build";
 
-query.usePaging();
-
-query.hasFields(`
-  users {
-    edges {
-      node {
-        id
-        name
+const query = new gqlBuild("query", "ListUsers")
+  .hasFields(`
+    users {
+      edges {
+        node {
+          id
+          name
+        }
+      }
+      pageInfo {
+        hasNextPage
+        endCursor
       }
     }
-    pageInfo {
-      hasNextPage
-      endCursor
-    }
-  }
-`);
+  `)
+  .withVariable("first", "Int", 20)
+  .withVariable("after", "String")
+  .usePaging({
+    first: variable("first"),
+    after: variable("after"),
+  });
 
-const result = query.build();
+console.log(query.buildString());
 ```
 
-## Design Philosophy
+Calling `query.usePaging()` with no options defaults to `{ first: 20, after: null }`. You remain responsible for selecting `edges` and `pageInfo` inside `hasFields()`.
 
-GraphQL operations can become difficult to manage when they are dynamically generated using string concatenation.
+## Multiple Root Fields & Aliases
 
-`gql-build` approaches this problem through structured composition.
+When your selection set contains multiple root fields (or aliases), pass `fieldName` as the last parameter (or inside `usePaging({ fieldName })`) to target a specific field:
 
-Its goal is to make GraphQL operations:
+```javascript
+import { gqlBuild, enumValue } from "gql-build";
 
-- Easier to construct.
-- Easier to reuse.
-- Easier to maintain.
-- More predictable.
-- Less dependent on manual string manipulation.
+const query = new gqlBuild("query")
+  .hasFields(`
+    activeUsers: users { id name }
+    archivedUsers: users { id }
+  `)
+  .hasFilter("status", enumValue("ACTIVE"), "activeUsers")
+  .usePaging({ first: 10, fieldName: "activeUsers" })
+  .hasFilter("status", enumValue("ARCHIVED"), "archivedUsers");
+```
 
-## Compatibility
+## API Overview
 
-- JavaScript
-- Node.js
-- GraphQL ecosystem
+- `new gqlBuild(operation = "query", operationName?)` (aliased as `GraphQLQueryBuilder` and default export)
+  - `.hasFields(fields)` — Parses and appends GraphQL selection fields.
+  - `.hasArgument(name, value, fieldName?)` — Sets or replaces an argument on a root field.
+  - `.hasArgumentBranch(name, callback, fieldName?)` — Builds a nested input object argument with `ArgumentBuilder`.
+  - `.hasFilter(name, value, fieldName?)` — Sets a field inside the root field's `where` argument.
+  - `.hasBooleanFilter(name, value, fieldName?)` — Strict boolean helper for `hasFilter()`.
+  - `.hasStringFilter(name, value, fieldName?)` — Strict string helper for `hasFilter()`.
+  - `.withFilters(callback, fieldName?)` — Configures the `where` argument using `FilterBuilder`.
+  - `.withVariable(name, type, defaultValue?)` — Registers an operation variable definition.
+  - `.usePaging({ first = 20, after = null, fieldName }?)` — Adds `first` and `after` arguments to a root field.
+  - `.build()` — Validates and returns a GraphQL `DocumentNode`.
+  - `.buildString()` / `.toString()` — Validates and returns the printed GraphQL string.
+- Helpers & Supporting Classes: `variable(name)`, `enumValue(name)`, `FilterBuilder`, `ArgumentBuilder`, `BranchNode`, `LeafNode`.
 
 ## Contributing
 
@@ -241,13 +355,9 @@ Contributions, bug reports, feature requests, and suggestions are welcome.
 1. Fork the repository.
 2. Create a feature branch.
 3. Make your changes.
-4. Add or update tests.
+4. Add or update tests (`npm test`).
 5. Submit a pull request.
 
 ## License
 
-MIT
-
----
-
-**gql-build** — Build GraphQL operations structurally.
+[MIT](LICENSE)

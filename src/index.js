@@ -1,18 +1,29 @@
-import {
+"use strict";
+
+const {
   Kind,
   OperationTypeNode,
   parse,
+  parseType,
   print,
-} from "graphql";
+} = require("graphql");
+
+const GRAPHQL_NAME_RE = /^[_A-Za-z][_0-9A-Za-z]*$/;
+const VALID_OPERATIONS = new Set([
+  OperationTypeNode.QUERY,
+  OperationTypeNode.MUTATION,
+  OperationTypeNode.SUBSCRIPTION,
+]);
+
+function createSafeObject() {
+  return Object.create(null);
+}
 
 /**
  * Validate GraphQL names.
  */
 function assertName(name, label = "Name") {
-  if (
-    typeof name !== "string" ||
-    !/^[_A-Za-z][_0-9A-Za-z]*$/.test(name)
-  ) {
+  if (typeof name !== "string" || !GRAPHQL_NAME_RE.test(name)) {
     throw new TypeError(`${label} must be a valid GraphQL name.`);
   }
 }
@@ -23,13 +34,13 @@ function assertName(name, label = "Name") {
  * Example:
  *   variable("userId")
  */
-export function variable(name) {
+function variable(name) {
   assertName(name, "Variable name");
 
-  return {
+  return Object.freeze({
     __gqlBuildVariable: true,
     name,
-  };
+  });
 }
 
 function isVariable(value) {
@@ -41,10 +52,64 @@ function isVariable(value) {
 }
 
 /**
+ * Explicit GraphQL enum value literal.
+ *
+ * Example:
+ *   enumValue("ACTIVE")
+ */
+function enumValue(name) {
+  assertName(name, "Enum value");
+
+  return Object.freeze({
+    __gqlBuildEnum: true,
+    name,
+  });
+}
+
+function isEnumValue(value) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    value.__gqlBuildEnum === true
+  );
+}
+
+function isPlainObject(value) {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    isVariable(value) ||
+    isEnumValue(value)
+  ) {
+    return false;
+  }
+
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function toPlainObject(source) {
+  const result = {};
+
+  for (const [key, value] of Object.entries(source)) {
+    Object.defineProperty(result, key, {
+      value: isPlainObject(value) ? toPlainObject(value) : value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+
+  return result;
+}
+
+/**
  * Convert JavaScript values into GraphQL AST value nodes.
  */
-function valueToAST(value) {
+function valueToAST(value, seen = new WeakSet()) {
   if (isVariable(value)) {
+    assertName(value.name, "Variable name");
     return {
       kind: Kind.VARIABLE,
       name: {
@@ -54,8 +119,24 @@ function valueToAST(value) {
     };
   }
 
+  if (isEnumValue(value)) {
+    assertName(value.name, "Enum value");
+    return {
+      kind: Kind.ENUM,
+      value: value.name,
+    };
+  }
+
   if (value === null) {
     return { kind: Kind.NULL };
+  }
+
+  if (value instanceof ArgumentBuilder) {
+    return valueToAST(value.toValue(), seen);
+  }
+
+  if (value instanceof FilterBuilder) {
+    return valueToAST(value.toObject(), seen);
   }
 
   if (typeof value === "string") {
@@ -91,54 +172,61 @@ function valueToAST(value) {
   }
 
   if (Array.isArray(value)) {
-    return {
-      kind: Kind.LIST,
-      values: value.map(valueToAST),
-    };
+    if (seen.has(value)) {
+      throw new TypeError("Circular reference detected in GraphQL input value.");
+    }
+
+    seen.add(value);
+    try {
+      return {
+        kind: Kind.LIST,
+        values: Array.from(value, (item) => valueToAST(item, seen)),
+      };
+    } finally {
+      seen.delete(value);
+    }
   }
 
-  if (typeof value === "object") {
-    const fields = Object.entries(value).map(([key, fieldValue]) => {
-      assertName(key, "Object field name");
+  if (isPlainObject(value)) {
+    if (seen.has(value)) {
+      throw new TypeError("Circular reference detected in GraphQL input value.");
+    }
 
-      if (fieldValue === undefined) {
-        throw new TypeError(
-          `Undefined is not a valid GraphQL input value: ${key}`
-        );
-      }
+    seen.add(value);
+    try {
+      const fields = Object.entries(value).map(([key, fieldValue]) => {
+        assertName(key, "Object field name");
+
+        if (fieldValue === undefined) {
+          throw new TypeError(
+            `Undefined is not a valid GraphQL input value: ${key}`
+          );
+        }
+
+        return {
+          kind: Kind.OBJECT_FIELD,
+          name: {
+            kind: Kind.NAME,
+            value: key,
+          },
+          value: valueToAST(fieldValue, seen),
+        };
+      });
 
       return {
-        kind: Kind.OBJECT_FIELD,
-        name: {
-          kind: Kind.NAME,
-          value: key,
-        },
-        value: valueToAST(fieldValue),
+        kind: Kind.OBJECT,
+        fields,
       };
-    });
-
-    return {
-      kind: Kind.OBJECT,
-      fields,
-    };
+    } finally {
+      seen.delete(value);
+    }
   }
 
   throw new TypeError(
-    `Unsupported GraphQL input value: ${typeof value}`
+    `Unsupported GraphQL input value: ${
+      value === undefined ? "undefined" : Object.prototype.toString.call(value)
+    }`
   );
-}
-
-function argumentNode(name, value) {
-  assertName(name, "Argument name");
-
-  return {
-    kind: Kind.ARGUMENT,
-    name: {
-      kind: Kind.NAME,
-      value: name,
-    },
-    value: valueToAST(value),
-  };
 }
 
 /**
@@ -146,7 +234,7 @@ function argumentNode(name, value) {
  *
  * Represents a nested GraphQL input object.
  */
-export class BranchNode {
+class BranchNode {
   constructor(name) {
     assertName(name);
 
@@ -154,14 +242,37 @@ export class BranchNode {
     this.children = [];
   }
 
-  add(node) {
-    if (!(node instanceof BranchNode) && !(node instanceof LeafNode)) {
-      throw new TypeError(
-        "BranchNode accepts only BranchNode or LeafNode instances."
-      );
+  add(nodeOrName, value) {
+    if (arguments.length === 1) {
+      if (
+        !(nodeOrName instanceof BranchNode) &&
+        !(nodeOrName instanceof LeafNode)
+      ) {
+        throw new TypeError(
+          "BranchNode accepts only BranchNode or LeafNode instances."
+        );
+      }
+
+      this.children.push(nodeOrName);
+      return this;
     }
 
-    this.children.push(node);
+    this.children.push(new LeafNode(nodeOrName, value));
+    return this;
+  }
+
+  branch(name, callback) {
+    const child = new BranchNode(name);
+
+    if (callback !== undefined && typeof callback !== "function") {
+      throw new TypeError("Branch callback must be a function.");
+    }
+
+    if (typeof callback === "function") {
+      callback(child);
+    }
+
+    this.children.push(child);
     return this;
   }
 
@@ -183,7 +294,7 @@ export class BranchNode {
 /**
  * Represents a scalar or nested input value.
  */
-export class LeafNode {
+class LeafNode {
   constructor(name, value) {
     assertName(name);
 
@@ -207,10 +318,19 @@ export class LeafNode {
   }
 }
 
+function nodeToObject(nodes) {
+  return Object.fromEntries(
+    nodes.map((node) => [
+      node.name,
+      node instanceof BranchNode ? nodeToObject(node.children) : node.value,
+    ])
+  );
+}
+
 /**
  * Build a reusable GraphQL input object.
  */
-export class ArgumentBuilder {
+class ArgumentBuilder {
   constructor() {
     this.nodes = [];
   }
@@ -223,6 +343,10 @@ export class ArgumentBuilder {
   branch(name, callback) {
     const branch = new BranchNode(name);
 
+    if (callback !== undefined && typeof callback !== "function") {
+      throw new TypeError("Branch callback must be a function.");
+    }
+
     if (typeof callback === "function") {
       callback(branch);
     }
@@ -232,28 +356,8 @@ export class ArgumentBuilder {
   }
 
   toValue() {
-    return Object.fromEntries(
-      this.nodes.map((node) => [
-        node.name,
-        node instanceof BranchNode
-          ? node.children.length
-            ? nodeToObject(node.children)
-            : {}
-          : node.value,
-      ])
-    );
+    return nodeToObject(this.nodes);
   }
-}
-
-function nodeToObject(nodes) {
-  return Object.fromEntries(
-    nodes.map((node) => [
-      node.name,
-      node instanceof BranchNode
-        ? nodeToObject(node.children)
-        : node.value,
-    ])
-  );
 }
 
 /**
@@ -262,9 +366,9 @@ function nodeToObject(nodes) {
  * Operators are intentionally generic. Your GraphQL server's
  * schema determines which operators it accepts.
  */
-export class FilterBuilder {
+class FilterBuilder {
   constructor() {
-    this.filters = {};
+    this.filters = createSafeObject();
   }
 
   set(name, value) {
@@ -278,64 +382,99 @@ export class FilterBuilder {
     return this;
   }
 
+  #setOperator(name, operator, value) {
+    assertName(name, "Filter name");
+
+    if (value === undefined) {
+      throw new TypeError("Filter value cannot be undefined.");
+    }
+
+    const existing = this.filters[name];
+    const next = createSafeObject();
+
+    if (isPlainObject(existing)) {
+      for (const [key, item] of Object.entries(existing)) {
+        next[key] = item;
+      }
+    }
+
+    next[operator] = value;
+    this.filters[name] = next;
+    return this;
+  }
+
   equals(name, value) {
-    return this.set(name, { eq: value });
+    return this.#setOperator(name, "eq", value);
   }
 
   notEquals(name, value) {
-    return this.set(name, { neq: value });
+    return this.#setOperator(name, "neq", value);
   }
 
   in(name, values) {
     if (!Array.isArray(values)) {
       throw new TypeError("The 'in' operator expects an array.");
     }
+    if (Array.from(values).some((item) => item === undefined)) {
+      throw new TypeError("The 'in' operator array cannot contain undefined.");
+    }
 
-    return this.set(name, { in: values });
+    return this.#setOperator(name, "in", values);
   }
 
   notIn(name, values) {
     if (!Array.isArray(values)) {
       throw new TypeError("The 'notIn' operator expects an array.");
     }
+    if (Array.from(values).some((item) => item === undefined)) {
+      throw new TypeError(
+        "The 'notIn' operator array cannot contain undefined."
+      );
+    }
 
-    return this.set(name, { notIn: values });
+    return this.#setOperator(name, "notIn", values);
   }
 
   contains(name, value) {
-    return this.set(name, { contains: value });
+    return this.#setOperator(name, "contains", value);
   }
 
   startsWith(name, value) {
-    return this.set(name, { startsWith: value });
+    return this.#setOperator(name, "startsWith", value);
   }
 
   endsWith(name, value) {
-    return this.set(name, { endsWith: value });
+    return this.#setOperator(name, "endsWith", value);
   }
 
   gt(name, value) {
-    return this.set(name, { gt: value });
+    return this.#setOperator(name, "gt", value);
   }
 
   gte(name, value) {
-    return this.set(name, { gte: value });
+    return this.#setOperator(name, "gte", value);
   }
 
   lt(name, value) {
-    return this.set(name, { lt: value });
+    return this.#setOperator(name, "lt", value);
   }
 
   lte(name, value) {
-    return this.set(name, { lte: value });
+    return this.#setOperator(name, "lte", value);
   }
 
   isNull(name, value = true) {
-    return this.set(name, { isNull: value });
+    if (typeof value !== "boolean" && !isVariable(value)) {
+      throw new TypeError(
+        "The 'isNull' operator expects a boolean or GraphQL variable."
+      );
+    }
+
+    return this.#setOperator(name, "isNull", value);
   }
 
   toObject() {
-    return { ...this.filters };
+    return toPlainObject(this.filters);
   }
 }
 
@@ -344,15 +483,9 @@ export class FilterBuilder {
  *
  * Builds GraphQL DocumentNode objects using the GraphQL AST.
  */
-export class gqlBuild {
-  constructor(operation = "query", operationName) {
-    const validOperations = [
-      "query",
-      "mutation",
-      "subscription",
-    ];
-
-    if (!validOperations.includes(operation)) {
+class gqlBuild {
+  constructor(operation = OperationTypeNode.QUERY, operationName) {
+    if (!VALID_OPERATIONS.has(operation)) {
       throw new TypeError(
         `Unsupported operation "${operation}". Expected query, mutation, or subscription.`
       );
@@ -384,9 +517,18 @@ export class gqlBuild {
 
     const document = parse(`query __GqlBuildSelection { ${fields} }`);
 
-    const newSelections =
-      document.definitions[0].selectionSet.selections;
+    if (
+      document.definitions.length !== 1 ||
+      document.definitions[0].kind !== Kind.OPERATION_DEFINITION ||
+      document.definitions[0].operation !== OperationTypeNode.QUERY ||
+      document.definitions[0].name?.value !== "__GqlBuildSelection" ||
+      (document.definitions[0].variableDefinitions?.length ?? 0) > 0 ||
+      (document.definitions[0].directives?.length ?? 0) > 0
+    ) {
+      throw new TypeError("Fields must be a valid GraphQL selection set.");
+    }
 
+    const newSelections = document.definitions[0].selectionSet.selections;
     this.selections.push(...newSelections);
 
     return this;
@@ -483,7 +625,7 @@ export class gqlBuild {
     const target = this.#resolveField(fieldName);
 
     if (!this.fieldFilters.has(target)) {
-      this.fieldFilters.set(target, {});
+      this.fieldFilters.set(target, createSafeObject());
     }
 
     this.fieldFilters.get(target)[name] = value;
@@ -525,11 +667,31 @@ export class gqlBuild {
     callback(builder);
 
     const target = this.#resolveField(fieldName);
+    const merged = createSafeObject();
 
-    this.fieldFilters.set(target, {
-      ...(this.fieldFilters.get(target) ?? {}),
-      ...builder.toObject(),
-    });
+    const existing = this.fieldFilters.get(target);
+    if (existing) {
+      for (const [key, value] of Object.entries(existing)) {
+        merged[key] = value;
+      }
+    }
+
+    for (const [key, value] of Object.entries(builder.toObject())) {
+      if (isPlainObject(merged[key]) && isPlainObject(value)) {
+        const combined = createSafeObject();
+        for (const [op, opVal] of Object.entries(merged[key])) {
+          combined[op] = opVal;
+        }
+        for (const [op, opVal] of Object.entries(value)) {
+          combined[op] = opVal;
+        }
+        merged[key] = combined;
+      } else {
+        merged[key] = value;
+      }
+    }
+
+    this.fieldFilters.set(target, merged);
 
     return this;
   }
@@ -547,28 +709,26 @@ export class gqlBuild {
       throw new TypeError("Variable type must be a GraphQL type string.");
     }
 
-    const parsed = parse(
-      `query __GqlBuildVariable($${name}: ${type}) { __typename }`
-    );
+    const typeNode = parseType(type);
 
-    const definition =
-      parsed.definitions[0].variableDefinitions[0];
-
-    if (
-      defaultValue !== undefined &&
-      isVariable(defaultValue)
-    ) {
+    if (defaultValue !== undefined && isVariable(defaultValue)) {
       throw new TypeError(
         "A GraphQL variable cannot be used as another variable's default value."
       );
     }
 
     this.variables.set(name, {
-      ...definition,
+      kind: Kind.VARIABLE_DEFINITION,
+      variable: {
+        kind: Kind.VARIABLE,
+        name: {
+          kind: Kind.NAME,
+          value: name,
+        },
+      },
+      type: typeNode,
       defaultValue:
-        defaultValue === undefined
-          ? undefined
-          : valueToAST(defaultValue),
+        defaultValue === undefined ? undefined : valueToAST(defaultValue),
     });
 
     return this;
@@ -580,14 +740,20 @@ export class gqlBuild {
    * This adds `first` and `after` arguments.
    * You remain responsible for selecting edges and pageInfo.
    */
-  usePaging({
-    first = 20,
-    after = null,
-    fieldName,
-  } = {}) {
-    if (!Number.isInteger(first) || first < 0) {
-      throw new TypeError("Pagination 'first' must be a non-negative integer.");
+  usePaging(options = {}) {
+    if (options !== undefined && !isPlainObject(options)) {
+      throw new TypeError("usePaging expects an options object.");
     }
+
+    const { first = 20, after = null, fieldName } = options;
+
+    if (!isVariable(first) && (!Number.isInteger(first) || first < 0)) {
+      throw new TypeError(
+        "Pagination 'first' must be a non-negative integer or GraphQL variable."
+      );
+    }
+
+    valueToAST(after);
 
     const target = this.#resolveField(fieldName);
 
@@ -701,4 +867,16 @@ export class gqlBuild {
   }
 }
 
-export default gqlBuild;
+const GraphQLQueryBuilder = gqlBuild;
+
+module.exports = {
+  gqlBuild,
+  GraphQLQueryBuilder,
+  FilterBuilder,
+  ArgumentBuilder,
+  BranchNode,
+  LeafNode,
+  variable,
+  enumValue,
+  default: gqlBuild,
+};
